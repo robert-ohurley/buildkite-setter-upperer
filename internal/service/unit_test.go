@@ -29,13 +29,3 @@ WantedBy=multi-user.target
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
-
-func TestRegistered(t *testing.T) {
-	logs := "starting\nSuccessfully registered agent \"box-1\" with tags [queue=linux]\n"
-	if !Registered(logs) {
-		t.Fatal("expected registered")
-	}
-	if Registered("starting\nfailed to register: 401\n") {
-		t.Fatal("expected not registered")
-	}
-}

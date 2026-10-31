@@ -13,8 +13,6 @@ import (
 	"strings"
 
 	"golang.org/x/term"
-
-	"buildkite-setter-upperer/internal/config"
 )
 
 const usage = `usage:
@@ -22,8 +20,8 @@ const usage = `usage:
   bksetup uninstall [--purge]
   bksetup status
 
-The agent token is read from BUILDKITE_AGENT_TOKEN, then from an existing
-config, then from stdin.
+The agent token is read from BUILDKITE_AGENT_TOKEN, else from stdin. It is
+required unless --dry-run is set.
 `
 
 type installOpts struct {
@@ -54,15 +52,23 @@ func parseInstall(args []string) (installOpts, error) {
 	return o, nil
 }
 
-// resolveToken picks the token from env, then an existing cfg, then the first line of stdin.
-func resolveToken(env string, existingCfg []byte, stdin io.Reader) (string, error) {
+// dryRunToken stands in for the token on a dry run, which writes nothing.
+const dryRunToken = "dry-run-placeholder"
+
+// resolveToken takes the token from env, else the first line of input. Only a
+// dry run may go without one.
+func resolveToken(env string, dryRun bool, input func() (io.Reader, error)) (string, error) {
 	if env != "" {
 		return env, nil
 	}
-	if tok := config.TokenFromConfig(existingCfg); tok != "" {
-		return tok, nil
+	if dryRun {
+		return dryRunToken, nil
 	}
-	line, err := bufio.NewReader(stdin).ReadString('\n')
+	in, err := input()
+	if err != nil {
+		return "", err
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
 	if err != nil && err != io.EOF {
 		return "", err
 	}
@@ -110,6 +116,8 @@ func main() {
 		}
 	case "status":
 		err = status(ctx)
+	case "service-run": // started by the Windows service manager, not by people
+		err = serviceRun()
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -64,8 +65,12 @@ func releaseServer(t *testing.T, tgz []byte, sum string) *httptest.Server {
 	mux.HandleFunc("/download/v4.9.0/buildkite-agent-linux-amd64-4.9.0.tar.gz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write(tgz)
 	})
+	mux.HandleFunc("/download/v4.9.0/buildkite-agent-windows-amd64-4.9.0.zip", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(tgz)
+	})
 	mux.HandleFunc("/download/v4.9.0/buildkite-agent-4.9.0.SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  buildkite-agent-linux-amd64-4.9.0.tar.gz\n", sum)
+		fmt.Fprintf(w, "%s  buildkite-agent-windows-amd64-4.9.0.zip\n", sum)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -105,5 +110,24 @@ func TestFetchBinaryRejectsChecksumMismatch(t *testing.T) {
 
 	if _, err := c.FetchBinary(context.Background(), "4.9.0", "linux", "amd64"); err == nil {
 		t.Fatal("expected checksum error")
+	}
+}
+
+func TestFetchBinaryWindowsZip(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	f, _ := zw.Create("buildkite-agent.exe")
+	f.Write([]byte("EXE"))
+	zw.Close()
+	z := buf.Bytes()
+	srv := releaseServer(t, z, fmt.Sprintf("%x", sha256.Sum256(z)))
+	c := Client{HTTP: srv.Client(), APIBase: srv.URL, DownloadBase: srv.URL + "/download"}
+
+	got, err := c.FetchBinary(context.Background(), "4.9.0", "windows", "amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "EXE" {
+		t.Fatalf("got %q", got)
 	}
 }

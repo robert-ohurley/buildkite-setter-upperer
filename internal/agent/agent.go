@@ -3,6 +3,7 @@ package agent
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -72,11 +73,16 @@ func (c Client) LatestVersion(ctx context.Context) (string, error) {
 	return strings.TrimPrefix(rel.TagName, "v"), nil
 }
 
-// FetchBinary downloads the release tarball for goos/goarch, checks it against
-// the release's SHA256SUMS and returns the buildkite-agent binary inside it.
+// FetchBinary downloads the release archive for goos/goarch (a .zip on Windows,
+// a .tar.gz elsewhere), checks it against the release's SHA256SUMS and returns
+// the buildkite-agent binary inside it.
 func (c Client) FetchBinary(ctx context.Context, version, goos, goarch string) ([]byte, error) {
 	base := fmt.Sprintf("%s/v%s", c.DownloadBase, version)
-	file := fmt.Sprintf("buildkite-agent-%s-%s-%s.tar.gz", goos, goarch, version)
+	ext, bin := "tar.gz", "buildkite-agent"
+	if goos == "windows" {
+		ext, bin = "zip", "buildkite-agent.exe"
+	}
+	file := fmt.Sprintf("buildkite-agent-%s-%s-%s.%s", goos, goarch, version, ext)
 
 	sums, err := c.get(ctx, fmt.Sprintf("%s/buildkite-agent-%s.SHA256SUMS", base, version))
 	if err != nil {
@@ -86,17 +92,39 @@ func (c Client) FetchBinary(ctx context.Context, version, goos, goarch string) (
 	if err != nil {
 		return nil, err
 	}
-	tgz, err := c.get(ctx, base+"/"+file)
+	archive, err := c.get(ctx, base+"/"+file)
 	if err != nil {
 		return nil, err
 	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(tgz)); got != want {
+	if got := fmt.Sprintf("%x", sha256.Sum256(archive)); got != want {
 		return nil, fmt.Errorf("%s: checksum mismatch: got %s, want %s", file, got, want)
 	}
-	return extract(tgz, "buildkite-agent")
+	if ext == "zip" {
+		return extractZip(archive, bin)
+	}
+	return extractTarGz(archive, bin)
 }
 
-func extract(tgz []byte, name string) ([]byte, error) {
+func extractZip(data []byte, name string) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range zr.File {
+		if path.Clean(f.Name) != name {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
+	}
+	return nil, fmt.Errorf("%s not found in archive", name)
+}
+
+func extractTarGz(tgz []byte, name string) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(tgz))
 	if err != nil {
 		return nil, err

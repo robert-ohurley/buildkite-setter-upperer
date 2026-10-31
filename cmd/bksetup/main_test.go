@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -21,29 +22,40 @@ func TestParseInstallDefaults(t *testing.T) {
 	}
 }
 
+func noInput(t *testing.T) func() (io.Reader, error) {
+	return func() (io.Reader, error) {
+		t.Fatal("token input should not be read")
+		return nil, nil
+	}
+}
+
+func input(s string) func() (io.Reader, error) {
+	return func() (io.Reader, error) { return strings.NewReader(s), nil }
+}
+
 func TestResolveTokenPrefersEnv(t *testing.T) {
-	got, err := resolveToken("from-env", []byte(`token="from-cfg"`), strings.NewReader("from-stdin\n"))
+	got, err := resolveToken("from-env", false, noInput(t))
 	if err != nil || got != "from-env" {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
 
-func TestResolveTokenFallsBackToExistingConfig(t *testing.T) {
-	got, err := resolveToken("", []byte(`token="from-cfg"`), strings.NewReader("from-stdin\n"))
-	if err != nil || got != "from-cfg" {
-		t.Fatalf("got %q, %v", got, err)
-	}
-}
-
-func TestResolveTokenReadsStdin(t *testing.T) {
-	got, err := resolveToken("", nil, strings.NewReader("  from-stdin  \n"))
+func TestResolveTokenReadsInput(t *testing.T) {
+	got, err := resolveToken("", false, input("  from-stdin  \n"))
 	if err != nil || got != "from-stdin" {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
 
-func TestResolveTokenEmptyStdinErrors(t *testing.T) {
-	if _, err := resolveToken("", nil, strings.NewReader("")); err == nil {
+func TestResolveTokenRequiredForRealRun(t *testing.T) {
+	if _, err := resolveToken("", false, input("")); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestResolveTokenDryRunNeedsNoToken(t *testing.T) {
+	got, err := resolveToken("", true, noInput(t))
+	if err != nil || got == "" {
+		t.Fatalf("got %q, %v", got, err)
 	}
 }

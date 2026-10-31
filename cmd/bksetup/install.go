@@ -3,40 +3,51 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"time"
 
 	"buildkite-setter-upperer/internal/agent"
 	"buildkite-setter-upperer/internal/config"
-	"buildkite-setter-upperer/internal/platform"
-	"buildkite-setter-upperer/internal/service"
+	"buildkite-setter-upperer/internal/logs"
 	"buildkite-setter-upperer/internal/shell"
 	"buildkite-setter-upperer/internal/steps"
 	"buildkite-setter-upperer/internal/sysuser"
 )
 
-const (
-	agentUser  = "buildkite-agent"
-	homeDir    = "/var/lib/buildkite-agent"
-	buildsDir  = homeDir + "/builds"
-	pluginsDir = homeDir + "/plugins"
-	cfgDir     = "/etc/buildkite-agent"
-	hooksDir   = cfgDir + "/hooks"
-	cfgPath    = cfgDir + "/buildkite-agent.cfg"
-	binPath    = "/usr/local/bin/buildkite-agent"
-)
+const agentUser = "buildkite-agent"
+
+// paths is where an install puts things. Each host_<goos>.go defines hostPaths.
+type paths struct {
+	Bin     string // buildkite-agent binary
+	CfgDir  string
+	Cfg     string
+	Hooks   string
+	Home    string // agent user's home; builds and plugins live under it
+	Builds  string
+	Plugins string
+	Log     string // agent log file; empty where the journal is used
+}
+
+// restartWrap marks a step as one whose pending work means the agent must restart.
+type restartWrap func(steps.Func) steps.Func
+
+// Each host_<goos>.go provides:
+//
+//	hostPaths() paths
+//	preflight(ctx) error
+//	setupSteps(p) []steps.Step                                  deps, user, directories
+//	stopForUpgrade(ctx) error                                   before replacing a binary that may be running
+//	serviceSteps(p, needsRestart, restartPending) []steps.Step  install and (re)start the service
+//	agentLogs(ctx, p) (string, error)                           log output of the current agent run
+//	serviceState(ctx) (enabled, running bool)
+//	uninstall(ctx, purge) error
 
 func install(ctx context.Context, o installOpts) error {
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("%s is not supported yet", runtime.GOOS)
-	}
+	p := hostPaths()
 	if err := preflight(ctx); err != nil {
 		return err
 	}
@@ -45,21 +56,13 @@ func install(ctx context.Context, o installOpts) error {
 	if err != nil {
 		return err
 	}
-	env := os.Getenv("BUILDKITE_AGENT_TOKEN")
-	existing, _ := os.ReadFile(cfgPath)
-	var in io.Reader = strings.NewReader("")
-	if env == "" && config.TokenFromConfig(existing) == "" {
-		if in, err = tokenInput(); err != nil {
-			return err
-		}
-	}
-	token, err := resolveToken(env, existing, in)
+	token, err := resolveToken(os.Getenv("BUILDKITE_AGENT_TOKEN"), o.dryRun, tokenInput)
 	if err != nil {
 		return err
 	}
 	cfg, err := config.Render(config.Agent{
 		Token: token, Name: o.name, Tags: tags, Spawn: o.spawn,
-		BuildPath: buildsDir, HooksPath: hooksDir, PluginsPath: pluginsDir,
+		BuildPath: p.Builds, HooksPath: p.Hooks, PluginsPath: p.Plugins,
 	})
 	if err != nil {
 		return err
@@ -87,92 +90,31 @@ func install(ctx context.Context, o installOpts) error {
 		return s
 	}
 
-	all := []steps.Step{
-		steps.Func{
-			Desc:    "install git",
-			CheckFn: func(context.Context) (bool, error) { _, err := exec.LookPath("git"); return err == nil, nil },
-			ApplyFn: func(ctx context.Context) error {
-				cmd, err := platform.InstallCommand(exec.LookPath, "git")
-				if err != nil {
-					return err
-				}
-				_, err = shell.Run(ctx, cmd[0], cmd[1:]...)
-				return err
-			},
-		},
-		steps.Func{
-			Desc:    "create user " + agentUser,
-			CheckFn: func(context.Context) (bool, error) { return sysuser.Exists(agentUser), nil },
-			ApplyFn: func(ctx context.Context) error { return sysuser.CreateLinux(ctx, agentUser, homeDir) },
-		},
-		steps.Func{
-			Desc:    "create directories",
-			CheckFn: func(context.Context) (bool, error) { return allExist(cfgDir, hooksDir, buildsDir, pluginsDir), nil },
-			ApplyFn: func(context.Context) error {
-				// /etc stays root owned so jobs can't rewrite hooks or config.
-				for _, d := range []string{cfgDir, hooksDir} {
-					if err := os.MkdirAll(d, 0o755); err != nil {
-						return err
-					}
-				}
-				for _, d := range []string{homeDir, buildsDir, pluginsDir} {
-					if err := os.MkdirAll(d, 0o755); err != nil {
-						return err
-					}
-					if err := sysuser.Chown(d, agentUser); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
+	all := setupSteps(p)
+	all = append(all,
 		needsRestart(steps.Func{
 			Desc: "install buildkite-agent " + version,
 			CheckFn: func(ctx context.Context) (bool, error) {
-				out, err := shell.Run(ctx, binPath, "--version")
-				if err != nil {
-					return false, nil
-				}
-				v, err := agent.ParseVersion(out)
-				return err == nil && v == version, nil
+				return installedVersion(ctx, p.Bin) == version, nil
 			},
 			ApplyFn: func(ctx context.Context) error {
 				bin, err := rel.FetchBinary(ctx, version, runtime.GOOS, runtime.GOARCH)
 				if err != nil {
 					return err
 				}
-				return writeFile(binPath, bin, 0o755, "")
-			},
-		}),
-		needsRestart(steps.Func{
-			Desc:    "write " + cfgPath,
-			CheckFn: func(context.Context) (bool, error) { return sameContent(cfgPath, cfg), nil },
-			ApplyFn: func(context.Context) error { return writeFile(cfgPath, cfg, 0o600, agentUser) },
-		}),
-		needsRestart(steps.Func{
-			Desc: "write " + service.UnitPath,
-			CheckFn: func(context.Context) (bool, error) {
-				return sameContent(service.UnitPath, service.Unit(binPath, cfgPath)), nil
-			},
-			ApplyFn: func(context.Context) error {
-				return writeFile(service.UnitPath, service.Unit(binPath, cfgPath), 0o644, "")
-			},
-		}),
-		steps.Func{
-			Desc: "enable and start " + service.Name,
-			CheckFn: func(ctx context.Context) (bool, error) {
-				return !restart && service.IsEnabled(ctx) && service.IsActive(ctx), nil
-			},
-			ApplyFn: func(ctx context.Context) error {
-				for _, f := range []func(context.Context) error{service.DaemonReload, service.Enable, service.Restart} {
-					if err := f(ctx); err != nil {
-						return err
-					}
+				if err := stopForUpgrade(ctx); err != nil {
+					return err
 				}
-				return nil
+				return writeFile(p.Bin, bin, 0o755, "")
 			},
-		},
-	}
+		}),
+		needsRestart(steps.Func{
+			Desc:    "write " + p.Cfg,
+			CheckFn: func(context.Context) (bool, error) { return sameContent(p.Cfg, cfg), nil },
+			ApplyFn: func(context.Context) error { return writeFile(p.Cfg, cfg, 0o600, cfgOwner) },
+		}),
+	)
+	all = append(all, serviceSteps(p, needsRestart, func() bool { return restart })...)
 
 	if err := (steps.Runner{Out: os.Stdout, DryRun: o.dryRun}).Run(ctx, all); err != nil {
 		return err
@@ -180,27 +122,27 @@ func install(ctx context.Context, o installOpts) error {
 	if o.dryRun {
 		return nil
 	}
-	return waitForRegistration(ctx, 30*time.Second)
+	return waitForRegistration(ctx, p, 30*time.Second)
 }
 
-func preflight(ctx context.Context) error {
-	if os.Geteuid() != 0 {
-		return errors.New("must run as root (try: sudo -E bksetup install ...)")
+func status(ctx context.Context) error {
+	p := hostPaths()
+	version := installedVersion(ctx, p.Bin)
+	if version == "" {
+		version = "not installed"
 	}
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		return errors.New("systemctl not found; only systemd hosts are supported")
-	}
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		return errors.New("systemd is not running as init")
-	}
-	if out, err := shell.Run(ctx, "dpkg-query", "-W", "-f=${Status}", agentUser); err == nil && strings.Contains(out, "installed") {
-		return errors.New("the buildkite-agent apt package is installed; remove it first (apt remove buildkite-agent)")
-	}
-	if _, err := shell.Run(ctx, "rpm", "-q", agentUser); err == nil {
-		return errors.New("the buildkite-agent rpm is installed; remove it first")
-	}
+	text, _ := agentLogs(ctx, p)
+	enabled, running := serviceState(ctx)
+	fmt.Printf("binary:     %s (%s)\n", p.Bin, version)
+	fmt.Printf("config:     %s (exists: %t)\n", p.Cfg, allExist(p.Cfg))
+	fmt.Printf("enabled:    %t\n", enabled)
+	fmt.Printf("running:    %t\n", running)
+	fmt.Printf("registered: %t\n", logs.Registered(text))
+	return nil
+}
 
-	// Any HTTP response means we got through; Proxy honours HTTPS_PROXY.
+// checkReachable confirms egress to Buildkite. Any HTTP response counts; Proxy honours HTTPS_PROXY.
+func checkReachable(ctx context.Context) error {
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://agent.buildkite.com/", nil)
 	if err != nil {
@@ -214,12 +156,30 @@ func preflight(ctx context.Context) error {
 	return nil
 }
 
-func waitForRegistration(ctx context.Context, timeout time.Duration) error {
+func installedVersion(ctx context.Context, bin string) string {
+	out, err := shell.Run(ctx, bin, "--version")
+	if err != nil {
+		return ""
+	}
+	v, _ := agent.ParseVersion(out)
+	return v
+}
+
+// logFileSinceStart reads an agent log file and keeps only the current run.
+func logFileSinceStart(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return logs.SinceStart(string(b)), nil
+}
+
+func waitForRegistration(ctx context.Context, p paths, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	var logs string
+	var text string
 	for time.Now().Before(deadline) {
-		logs, _ = service.Logs(ctx)
-		if service.Registered(logs) {
+		text, _ = agentLogs(ctx, p)
+		if logs.Registered(text) {
 			fmt.Println("agent registered")
 			return nil
 		}
@@ -229,59 +189,7 @@ func waitForRegistration(ctx context.Context, timeout time.Duration) error {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return fmt.Errorf("agent did not register within %s; last log lines:\n%s", timeout, tail(logs, 20))
-}
-
-func uninstall(ctx context.Context, purge bool) error {
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("%s is not supported yet", runtime.GOOS)
-	}
-	if os.Geteuid() != 0 {
-		return errors.New("must run as root")
-	}
-	if _, err := os.Stat(service.UnitPath); err == nil {
-		if err := service.Stop(ctx); err != nil {
-			return err
-		}
-		if err := service.Disable(ctx); err != nil {
-			return err
-		}
-	}
-	for _, p := range []string{service.UnitPath, binPath, cfgDir} {
-		fmt.Println("remove:", p)
-		if err := os.RemoveAll(p); err != nil {
-			return err
-		}
-	}
-	if err := service.DaemonReload(ctx); err != nil {
-		return err
-	}
-	if !purge {
-		return nil
-	}
-	fmt.Println("remove:", homeDir)
-	if err := os.RemoveAll(homeDir); err != nil {
-		return err
-	}
-	if sysuser.Exists(agentUser) {
-		fmt.Println("remove user:", agentUser)
-		return sysuser.DeleteLinux(ctx, agentUser)
-	}
-	return nil
-}
-
-func status(ctx context.Context) error {
-	version := "not installed"
-	if out, err := shell.Run(ctx, binPath, "--version"); err == nil {
-		version, _ = agent.ParseVersion(out)
-	}
-	logs, _ := service.Logs(ctx)
-	fmt.Printf("binary:     %s (%s)\n", binPath, version)
-	fmt.Printf("config:     %s (exists: %t)\n", cfgPath, allExist(cfgPath))
-	fmt.Printf("enabled:    %t\n", service.IsEnabled(ctx))
-	fmt.Printf("active:     %t\n", service.IsActive(ctx))
-	fmt.Printf("registered: %t\n", service.Registered(logs))
-	return nil
+	return fmt.Errorf("agent did not register within %s; last log lines:\n%s", timeout, tail(text, 20))
 }
 
 func allExist(paths ...string) bool {
@@ -314,6 +222,16 @@ func writeFile(path string, data []byte, mode os.FileMode, owner string) error {
 		}
 	}
 	return os.Rename(tmp, path)
+}
+
+func removeAll(paths ...string) error {
+	for _, p := range paths {
+		fmt.Println("remove:", p)
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func tail(s string, n int) string {

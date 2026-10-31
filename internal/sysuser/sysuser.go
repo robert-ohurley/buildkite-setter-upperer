@@ -2,12 +2,11 @@
 package sysuser
 
 import (
-	"context"
+	"fmt"
 	"os"
 	"os/user"
 	"strconv"
-
-	"buildkite-setter-upperer/internal/shell"
+	"strings"
 )
 
 func Exists(name string) bool {
@@ -15,15 +14,27 @@ func Exists(name string) bool {
 	return err == nil
 }
 
-func CreateLinux(ctx context.Context, name, home string) error {
-	_, err := shell.Run(ctx, "useradd", "--system", "--user-group", "--create-home",
-		"--home-dir", home, "--shell", "/bin/bash", name)
-	return err
-}
-
-func DeleteLinux(ctx context.Context, name string) error {
-	_, err := shell.Run(ctx, "userdel", name)
-	return err
+// FreeID returns the lowest id in [lo, hi] not used in any of the
+// `dscl . -list /Users UniqueID`-style listings ("name id" per line).
+func FreeID(lo, hi int, listings ...string) (int, error) {
+	used := map[int]bool{}
+	for _, l := range listings {
+		for _, line := range strings.Split(l, "\n") {
+			f := strings.Fields(line)
+			if len(f) != 2 {
+				continue
+			}
+			if id, err := strconv.Atoi(f[1]); err == nil {
+				used[id] = true
+			}
+		}
+	}
+	for id := lo; id <= hi; id++ {
+		if !used[id] {
+			return id, nil
+		}
+	}
+	return 0, fmt.Errorf("no free id between %d and %d", lo, hi)
 }
 
 // Chown sets path's owner and group to the named user's uid and primary gid.

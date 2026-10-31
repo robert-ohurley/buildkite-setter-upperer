@@ -2,6 +2,7 @@ package config
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -69,12 +70,23 @@ func TestRenderRejectsUnsafeValues(t *testing.T) {
 	}
 }
 
-func TestTokenFromConfig(t *testing.T) {
-	cfg := []byte("# comment\nname=\"x\"\ntoken=\"secret\"\n")
-	if got := TokenFromConfig(cfg); got != "secret" {
-		t.Fatalf("got %q", got)
+// The agent's cfg parser doesn't unescape backslashes, so Windows paths must be written raw.
+func TestRenderWritesWindowsPathsVerbatim(t *testing.T) {
+	got, err := Render(Agent{Token: "t", Name: "n", Tags: []string{"queue=q"}, Spawn: 1,
+		BuildPath: `C:\ProgramData\BuildkiteAgent\builds`})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := TokenFromConfig([]byte("name=\"x\"\n")); got != "" {
-		t.Fatalf("got %q, want empty", got)
+	if !strings.Contains(string(got), `build-path="C:\ProgramData\BuildkiteAgent\builds"`) {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+// The agent's parser turns a literal \n into a newline and treats ' as a quote.
+func TestRenderRejectsSequencesTheAgentRewrites(t *testing.T) {
+	for _, path := range []string{`C:\data\nightly`, `it's`} {
+		if _, err := Render(Agent{Token: "t", Name: "n", Tags: []string{"queue=q"}, Spawn: 1, BuildPath: path}); err == nil {
+			t.Errorf("%q: expected error", path)
+		}
 	}
 }

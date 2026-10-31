@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -57,31 +56,21 @@ func Render(a Agent) ([]byte, error) {
 		{"hooks-path", a.HooksPath},
 		{"plugins-path", a.PluginsPath},
 	}
+	// The agent's parser strips ' and " from the ends, turns a literal \n into a
+	// newline and doesn't unescape anything else, so values are written raw.
 	for _, v := range values {
-		if strings.ContainsAny(v.val, "\"\n\r") {
-			return nil, fmt.Errorf("%s contains a quote or newline", v.key)
+		if strings.ContainsAny(v.val, "\"'\n\r") || strings.Contains(v.val, `\n`) {
+			return nil, fmt.Errorf("%s contains a quote, newline or \\n: %s", v.key, v.val)
 		}
 	}
 
 	var b bytes.Buffer
 	b.WriteString("# Managed by bksetup. Changes are overwritten on the next install.\n")
 	for i, v := range values {
-		fmt.Fprintf(&b, "%s=%q\n", v.key, v.val)
+		fmt.Fprintf(&b, "%s=\"%s\"\n", v.key, v.val)
 		if i == 2 {
 			fmt.Fprintf(&b, "spawn=%d\n", a.Spawn)
 		}
 	}
 	return b.Bytes(), nil
-}
-
-// TokenFromConfig returns the token from an existing cfg, or "" if none is set.
-func TokenFromConfig(cfg []byte) string {
-	sc := bufio.NewScanner(bytes.NewReader(cfg))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
-		if ok && strings.TrimSpace(k) == "token" {
-			return strings.Trim(strings.TrimSpace(v), `"`)
-		}
-	}
-	return ""
 }

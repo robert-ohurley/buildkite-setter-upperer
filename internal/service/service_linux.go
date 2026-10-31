@@ -1,4 +1,3 @@
-// Package service manages the buildkite-agent systemd unit.
 package service
 
 import (
@@ -9,42 +8,7 @@ import (
 	"buildkite-setter-upperer/internal/shell"
 )
 
-const (
-	Name     = "buildkite-agent"
-	UnitPath = "/etc/systemd/system/buildkite-agent.service"
-)
-
-// Unit is upstream's packaged unit
-// (packaging/linux/root/usr/share/buildkite-agent/systemd/buildkite-agent.service)
-// with only ExecStart changed.
-func Unit(binPath, cfgPath string) []byte {
-	return []byte(fmt.Sprintf(`[Unit]
-Description=Buildkite Agent
-Documentation=https://buildkite.com/agent
-After=syslog.target
-After=network.target
-
-[Service]
-Type=simple
-User=buildkite-agent
-Environment=HOME=/var/lib/buildkite-agent
-ExecStart=%s start --config %s
-RestartSec=5
-Restart=on-failure
-RestartForceExitStatus=SIGPIPE
-TimeoutStartSec=10
-TimeoutStopSec=0
-KillMode=process
-
-[Install]
-WantedBy=multi-user.target
-`, binPath, cfgPath))
-}
-
-// Registered reports whether agent logs show a successful registration.
-func Registered(logs string) bool {
-	return strings.Contains(logs, "Successfully registered agent")
-}
+const UnitPath = "/etc/systemd/system/buildkite-agent.service"
 
 func systemctl(ctx context.Context, args ...string) (string, error) {
 	return shell.Run(ctx, "systemctl", args...)
