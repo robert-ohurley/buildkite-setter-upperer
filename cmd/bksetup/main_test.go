@@ -59,3 +59,29 @@ func TestResolveTokenDryRunNeedsNoToken(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
+
+func TestCheckDowngrade(t *testing.T) {
+	cases := []struct {
+		installed, target string
+		allow, wantErr    bool
+	}{
+		{"", "3.100.0", false, false},
+		{"4.9.0", "4.9.0", false, false},
+		{"3.100.0", "4.9.0", false, false},
+		{"4.9.0", "3.100.0", false, true},
+		{"4.9.0", "3.100.0", true, false},
+	}
+	for _, c := range cases {
+		err := checkDowngrade(c.installed, c.target, c.allow)
+		if (err != nil) != c.wantErr {
+			t.Errorf("checkDowngrade(%q, %q, %v) = %v; wantErr %v", c.installed, c.target, c.allow, err, c.wantErr)
+		}
+	}
+}
+
+func TestParseInstallAllowDowngrade(t *testing.T) {
+	o, err := parseInstall([]string{"--queue", "linux", "--allow-downgrade"})
+	if err != nil || !o.allowDowngrade {
+		t.Fatalf("got %+v, %v", o, err)
+	}
+}

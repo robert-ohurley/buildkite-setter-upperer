@@ -16,7 +16,7 @@ import (
 )
 
 const usage = `usage:
-  bksetup install --queue <queue> [--tags k=v,...] [--name <name>] [--spawn N] [--agent-version X.Y.Z] [--dry-run]
+  bksetup install --queue <queue> [--tags k=v,...] [--name <name>] [--spawn N] [--agent-version X.Y.Z] [--allow-downgrade] [--dry-run]
   bksetup uninstall [--purge]
   bksetup status
 
@@ -25,12 +25,13 @@ required unless --dry-run is set.
 `
 
 type installOpts struct {
-	queue   string
-	tags    string
-	name    string
-	spawn   int
-	version string
-	dryRun  bool
+	queue          string
+	tags           string
+	name           string
+	spawn          int
+	version        string
+	allowDowngrade bool
+	dryRun         bool
 }
 
 func parseInstall(args []string) (installOpts, error) {
@@ -42,6 +43,7 @@ func parseInstall(args []string) (installOpts, error) {
 	fs.StringVar(&o.name, "name", "%hostname-%spawn", "agent name")
 	fs.IntVar(&o.spawn, "spawn", 1, "number of agents to run")
 	fs.StringVar(&o.version, "agent-version", "latest", "buildkite-agent version")
+	fs.BoolVar(&o.allowDowngrade, "allow-downgrade", false, "allow replacing the installed agent with an older version")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "print what would change without changing it")
 	if err := fs.Parse(args); err != nil {
 		return o, err

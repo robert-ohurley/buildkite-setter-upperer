@@ -75,6 +75,9 @@ func install(ctx context.Context, o installOpts) error {
 			return fmt.Errorf("resolve latest agent version: %w", err)
 		}
 	}
+	if err := checkDowngrade(installedVersion(ctx, p.Bin), version, o.allowDowngrade); err != nil {
+		return err
+	}
 
 	// Set when any step that affects the running agent has work to do.
 	restart := false
@@ -154,6 +157,19 @@ func checkReachable(ctx context.Context) error {
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// checkDowngrade refuses to replace installed with an older target unless allowed.
+// An unparseable installed version is replaced, as before.
+func checkDowngrade(installed, target string, allow bool) error {
+	if installed == "" || allow {
+		return nil
+	}
+	cmp, err := agent.CompareVersions(target, installed)
+	if err != nil || cmp >= 0 {
+		return nil
+	}
+	return fmt.Errorf("buildkite-agent %s is installed and %s is older; pass --allow-downgrade to replace it", installed, target)
 }
 
 func installedVersion(ctx context.Context, bin string) string {

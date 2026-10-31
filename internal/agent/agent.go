@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -42,6 +43,39 @@ func ParseVersion(out string) (string, error) {
 		return "", fmt.Errorf("can't parse version from %q", strings.TrimSpace(out))
 	}
 	return m[1], nil
+}
+
+// CompareVersions compares two X.Y.Z versions numerically, returning -1, 0 or 1.
+func CompareVersions(a, b string) (int, error) {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		na, err := versionPart(pa, i, a)
+		if err != nil {
+			return 0, err
+		}
+		nb, err := versionPart(pb, i, b)
+		if err != nil {
+			return 0, err
+		}
+		if na != nb {
+			if na < nb {
+				return -1, nil
+			}
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func versionPart(parts []string, i int, v string) (int, error) {
+	if i >= len(parts) {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(parts[i])
+	if err != nil {
+		return 0, fmt.Errorf("can't compare version %q", v)
+	}
+	return n, nil
 }
 
 // ChecksumFor finds the sha256 for file in a SHA256SUMS listing.

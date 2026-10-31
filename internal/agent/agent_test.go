@@ -131,3 +131,24 @@ func TestFetchBinaryWindowsZip(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"4.9.0", "4.9.0", 0},
+		{"3.100.0", "4.9.0", -1},
+		{"4.10.0", "4.9.0", 1},
+		{"4.9.1", "4.9.0", 1},
+	}
+	for _, c := range cases {
+		got, err := CompareVersions(c.a, c.b)
+		if err != nil || got != c.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, %v; want %d", c.a, c.b, got, err, c.want)
+		}
+	}
+	if _, err := CompareVersions("4.9.0-beta.1", "4.9.0"); err == nil {
+		t.Error("expected error for non-numeric version")
+	}
+}
