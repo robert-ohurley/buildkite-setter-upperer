@@ -1,0 +1,109 @@
+package agent
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestParseVersion(t *testing.T) {
+	got, err := ParseVersion("buildkite-agent version 4.9.0+15270.735f98f3de\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "4.9.0" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := ParseVersion("garbage"); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestChecksumFor(t *testing.T) {
+	sums := []byte("aaa  buildkite-agent-darwin-arm64-4.9.0.tar.gz\nbbb  buildkite-agent-linux-amd64-4.9.0.tar.gz\n")
+	got, err := ChecksumFor(sums, "buildkite-agent-linux-amd64-4.9.0.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "bbb" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := ChecksumFor(sums, "missing.tar.gz"); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
+func tarball(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write([]byte(body))
+	}
+	tw.Close()
+	gz.Close()
+	return buf.Bytes()
+}
+
+func releaseServer(t *testing.T, tgz []byte, sum string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/buildkite/agent/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"tag_name":"v4.9.0"}`)
+	})
+	mux.HandleFunc("/download/v4.9.0/buildkite-agent-linux-amd64-4.9.0.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(tgz)
+	})
+	mux.HandleFunc("/download/v4.9.0/buildkite-agent-4.9.0.SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s  buildkite-agent-linux-amd64-4.9.0.tar.gz\n", sum)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestLatestVersion(t *testing.T) {
+	srv := releaseServer(t, nil, "")
+	c := Client{HTTP: srv.Client(), APIBase: srv.URL, DownloadBase: srv.URL + "/download"}
+	got, err := c.LatestVersion(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "4.9.0" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFetchBinaryVerifiesAndExtracts(t *testing.T) {
+	tgz := tarball(t, map[string]string{"./buildkite-agent": "BINARY", "./buildkite-agent.cfg": "cfg"})
+	srv := releaseServer(t, tgz, fmt.Sprintf("%x", sha256.Sum256(tgz)))
+	c := Client{HTTP: srv.Client(), APIBase: srv.URL, DownloadBase: srv.URL + "/download"}
+
+	got, err := c.FetchBinary(context.Background(), "4.9.0", "linux", "amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "BINARY" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFetchBinaryRejectsChecksumMismatch(t *testing.T) {
+	tgz := tarball(t, map[string]string{"./buildkite-agent": "BINARY"})
+	srv := releaseServer(t, tgz, "0000")
+	c := Client{HTTP: srv.Client(), APIBase: srv.URL, DownloadBase: srv.URL + "/download"}
+
+	if _, err := c.FetchBinary(context.Background(), "4.9.0", "linux", "amd64"); err == nil {
+		t.Fatal("expected checksum error")
+	}
+}
